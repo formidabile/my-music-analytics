@@ -46,12 +46,16 @@ class ForecastMetric:
     exact_matches: int
     within_5: int
     within_10: int
+    mentions_count: int = 0
+    mentions_hits: int = 0
+    mentions_misses: int = 0
+    mentions_rate: float | None = None
 
 
 @dataclass(frozen=True)
 class ForecastComparison:
     forecast_year: int
-    predicted_position: int
+    predicted_position: int | None
     title: str
     artists: tuple[str, ...]
     release_year: int
@@ -61,29 +65,70 @@ class ForecastComparison:
     first_actual_year: int | None
     delay_years: int | None
     first_actual_position: int | None = None
+    forecast_type: str = "MAIN"
 
 
 def _ensure_forecast_tables(connection: sqlite3.Connection) -> None:
-    connection.executescript("""
-    CREATE TABLE IF NOT EXISTS forecast_years (
+    """Создаёт новую схему прогнозов и мигрирует старую без потери данных."""
+    connection.execute("""CREATE TABLE IF NOT EXISTS forecast_years (
         forecast_year INTEGER PRIMARY KEY CHECK (forecast_year BETWEEN 1900 AND 2100)
-    );
-    CREATE TABLE IF NOT EXISTS forecast_entries (
-        forecast_entry_id INTEGER PRIMARY KEY,
-        forecast_year INTEGER NOT NULL,
-        predicted_position INTEGER NOT NULL CHECK (predicted_position > 0),
-        title TEXT NOT NULL,
-        release_year INTEGER NOT NULL CHECK (release_year BETWEEN 1900 AND 2100),
-        artists_json TEXT NOT NULL,
-        languages_json TEXT NOT NULL,
-        countries_json TEXT NOT NULL,
-        identity_key TEXT NOT NULL,
-        UNIQUE (forecast_year, predicted_position),
-        UNIQUE (forecast_year, identity_key),
-        FOREIGN KEY (forecast_year) REFERENCES forecast_years(forecast_year) ON DELETE CASCADE
-    );
-    CREATE INDEX IF NOT EXISTS idx_forecast_entries_identity ON forecast_entries(identity_key);
-    """)
+    )""")
+    table = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_entries'"
+    ).fetchone()
+    if table is None:
+        connection.executescript("""
+        CREATE TABLE forecast_entries (
+            forecast_entry_id INTEGER PRIMARY KEY,
+            forecast_year INTEGER NOT NULL,
+            forecast_type TEXT NOT NULL DEFAULT 'MAIN' CHECK (forecast_type IN ('MAIN','MENTION')),
+            predicted_position INTEGER,
+            title TEXT NOT NULL,
+            release_year INTEGER NOT NULL CHECK (release_year BETWEEN 1900 AND 2100),
+            artists_json TEXT NOT NULL,
+            languages_json TEXT NOT NULL,
+            countries_json TEXT NOT NULL,
+            identity_key TEXT NOT NULL,
+            CHECK ((forecast_type='MAIN' AND predicted_position BETWEEN 1 AND 50)
+                OR (forecast_type='MENTION' AND predicted_position IS NULL)),
+            UNIQUE (forecast_year, identity_key),
+            FOREIGN KEY (forecast_year) REFERENCES forecast_years(forecast_year) ON DELETE CASCADE
+        );
+        """)
+    else:
+        columns = {row[1]: row for row in connection.execute("PRAGMA table_info(forecast_entries)")}
+        needs_migration = "forecast_type" not in columns or columns["predicted_position"][3] == 1
+        if needs_migration:
+            connection.execute("ALTER TABLE forecast_entries RENAME TO forecast_entries_legacy")
+            connection.executescript("""
+            CREATE TABLE forecast_entries (
+                forecast_entry_id INTEGER PRIMARY KEY,
+                forecast_year INTEGER NOT NULL,
+                forecast_type TEXT NOT NULL DEFAULT 'MAIN' CHECK (forecast_type IN ('MAIN','MENTION')),
+                predicted_position INTEGER,
+                title TEXT NOT NULL,
+                release_year INTEGER NOT NULL CHECK (release_year BETWEEN 1900 AND 2100),
+                artists_json TEXT NOT NULL,
+                languages_json TEXT NOT NULL,
+                countries_json TEXT NOT NULL,
+                identity_key TEXT NOT NULL,
+                CHECK ((forecast_type='MAIN' AND predicted_position BETWEEN 1 AND 50)
+                    OR (forecast_type='MENTION' AND predicted_position IS NULL)),
+                UNIQUE (forecast_year, identity_key),
+                FOREIGN KEY (forecast_year) REFERENCES forecast_years(forecast_year) ON DELETE CASCADE
+            );
+            """)
+            connection.execute("""INSERT INTO forecast_entries
+                (forecast_entry_id,forecast_year,forecast_type,predicted_position,title,release_year,
+                 artists_json,languages_json,countries_json,identity_key)
+                SELECT forecast_entry_id,forecast_year,'MAIN',predicted_position,title,release_year,
+                       artists_json,languages_json,countries_json,identity_key
+                FROM forecast_entries_legacy""")
+            connection.execute("DROP TABLE forecast_entries_legacy")
+    connection.execute("DROP INDEX IF EXISTS idx_forecast_entries_identity")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_forecast_entries_identity ON forecast_entries(identity_key)")
+    connection.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_forecast_main_position
+        ON forecast_entries(forecast_year,predicted_position) WHERE forecast_type='MAIN'""")
 
 
 def import_forecasts(
@@ -91,7 +136,7 @@ def import_forecasts(
     db_path: str | Path | None = None,
     replace_existing: bool = True,
 ) -> int:
-    """Импортирует листы с годами; номер строки данных становится прогнозной позицией."""
+    """Импортирует основной Top-50 и следующие за ним строки «Достойных упоминания»."""
     path = Path(workbook_path)
     if not path.is_file():
         raise FileNotFoundError(f"Файл прогнозов не найден: {path}")
@@ -111,28 +156,37 @@ def import_forecasts(
             continue
         entries = []
         seen = set()
-        for position, row in enumerate(rows, start=1):
+        data_number = 0
+        for row in rows:
             if not any(v is not None and str(v).strip() for v in row[:5]):
                 continue
+            data_number += 1
+            if data_number > 60:
+                errors.append(f"Лист {year}: допускается не более 50 основных прогнозов и 10 достойных упоминания")
+                continue
+            excel_row = data_number + 1
             if len(row) < 5 or any(row[i] is None or not str(row[i]).strip() for i in range(5)):
-                errors.append(f"Лист {year}, строка {position + 1}: заполните все пять полей")
+                errors.append(f"Лист {year}, строка {excel_row}: заполните все пять полей")
                 continue
             artists = _split(row[0])
             try:
                 release_year = int(row[4])
             except (TypeError, ValueError):
-                errors.append(f"Лист {year}, строка {position + 1}: некорректный год выпуска")
+                errors.append(f"Лист {year}, строка {excel_row}: некорректный год выпуска")
                 continue
             if not artists or not 1900 <= release_year <= 2100:
-                errors.append(f"Лист {year}, строка {position + 1}: некорректные исполнители или год")
+                errors.append(f"Лист {year}, строка {excel_row}: некорректные исполнители или год")
                 continue
             title = str(row[1]).strip()
             key = _identity(title, release_year, artists)
             if key in seen:
                 errors.append(f"Лист {year}: повтор песни '{title}'")
             seen.add(key)
+            forecast_type = "MAIN" if data_number <= 50 else "MENTION"
             entries.append({
-                "position": position, "title": title, "release_year": release_year,
+                "position": data_number if forecast_type == "MAIN" else None,
+                "forecast_type": forecast_type,
+                "title": title, "release_year": release_year,
                 "artists": artists, "languages": _split(row[2]), "countries": _split(row[3]),
                 "identity_key": json.dumps(key, ensure_ascii=False),
             })
@@ -154,8 +208,8 @@ def import_forecasts(
                 connection.execute("DELETE FROM forecast_years WHERE forecast_year=?", (year,))
             connection.execute("INSERT INTO forecast_years(forecast_year) VALUES (?)", (year,))
             connection.executemany("""INSERT INTO forecast_entries
-                (forecast_year,predicted_position,title,release_year,artists_json,languages_json,countries_json,identity_key)
-                VALUES (:year,:position,:title,:release_year,:artists,:languages,:countries,:identity_key)""",
+                (forecast_year,forecast_type,predicted_position,title,release_year,artists_json,languages_json,countries_json,identity_key)
+                VALUES (:year,:forecast_type,:position,:title,:release_year,:artists,:languages,:countries,:identity_key)""",
                 [{**e, "year": year, "artists": json.dumps(e["artists"], ensure_ascii=False),
                   "languages": json.dumps(e["languages"], ensure_ascii=False),
                   "countries": json.dumps(e["countries"], ensure_ascii=False)} for e in entries])
@@ -185,24 +239,23 @@ def _actual_entries(connection: sqlite3.Connection) -> tuple[dict[int, dict], di
 
 
 def get_forecast_analysis(db_path: str | Path | None = None) -> tuple[list[ForecastMetric], list[ForecastComparison], list[ForecastComparison]]:
-    """Возвращает метрики по годам, сравнение прогнозов и неожиданные попадания.
-
-    Отложенное попадание определяется относительно первого прогноза песни.
-    Повторные прогнозы остаются отдельными строками и оцениваются в своём году.
-    """
+    """Метрики основного Top-50, сопоставления всех прогнозов и неожиданные хиты."""
     with get_connection(db_path) as connection:
         _ensure_forecast_tables(connection)
-        actual_year_sizes, actual = _actual_entries(connection)
-        forecast_rows = connection.execute("SELECT * FROM forecast_entries ORDER BY forecast_year,predicted_position").fetchall()
+        _actual_year_sizes, actual = _actual_entries(connection)
+        forecast_rows = connection.execute("""SELECT * FROM forecast_entries
+            ORDER BY forecast_year, CASE forecast_type WHEN 'MAIN' THEN 0 ELSE 1 END, predicted_position""").fetchall()
     if not forecast_rows:
         return [], [], []
-    forecasts_by_key: dict[str, list[sqlite3.Row]] = {}
+
     parsed_rows = []
+    forecasts_by_key: dict[str, list[sqlite3.Row]] = {}
     for row in forecast_rows:
         artists = tuple(json.loads(row["artists_json"]))
         key = _identity(row["title"], row["release_year"], artists)
-        forecasts_by_key.setdefault(json.dumps(key, ensure_ascii=False), []).append(row)
-        parsed_rows.append((row, key, artists))
+        key_text = json.dumps(key, ensure_ascii=False)
+        forecasts_by_key.setdefault(key_text, []).append(row)
+        parsed_rows.append((row, key, artists, key_text))
     first_forecast = {key: min(r["forecast_year"] for r in rows) for key, rows in forecasts_by_key.items()}
     comparisons: list[ForecastComparison] = []
     metrics: list[ForecastMetric] = []
@@ -210,30 +263,56 @@ def get_forecast_analysis(db_path: str | Path | None = None) -> tuple[list[Forec
     forecast_years = sorted({r["forecast_year"] for r in forecast_rows})
     for year in forecast_years:
         year_rows = [item for item in parsed_rows if item[0]["forecast_year"] == year]
-        hits = 0; errors = []; exact = within5 = within10 = 0
+        main_rows = [item for item in year_rows if item[0]["forecast_type"] == "MAIN"]
+        mention_rows = [item for item in year_rows if item[0]["forecast_type"] == "MENTION"]
+        main_hits = 0
+        mention_hits = 0
+        errors: list[int] = []
+        exact = within5 = within10 = 0
         forecast_keys = {item[1] for item in year_rows}
         actual_this_year = {k: positions[year] for k, positions in actual.items() if year in positions}
-        for row, key, artists in year_rows:
+
+        for row, key, artists, key_text in year_rows:
             actual_pos = actual.get(key, {}).get(year)
-            first_actual = min((y for y in actual.get(key, {}) if y >= first_forecast[json.dumps(key, ensure_ascii=False)]), default=None)
+            first_actual = min((y for y in actual.get(key, {}) if y >= first_forecast[key_text]), default=None)
+            predicted_position = row["predicted_position"]
+            forecast_type = row["forecast_type"]
             if actual_pos is not None:
-                hits += 1
-                error = actual_pos - row["predicted_position"]
-                errors.append(abs(error))
-                exact += error == 0; within5 += abs(error) <= 5; within10 += abs(error) <= 10
-                status = "HIT"
+                if forecast_type == "MAIN":
+                    main_hits += 1
+                    error = actual_pos - predicted_position
+                    errors.append(abs(error))
+                    exact += error == 0
+                    within5 += abs(error) <= 5
+                    within10 += abs(error) <= 10
+                    status = "HIT"
+                else:
+                    mention_hits += 1
+                    error = None
+                    status = "MENTION_HIT"
             else:
                 error = None
                 status = "DELAYED" if first_actual is not None else "PENDING"
-            comparisons.append(ForecastComparison(year,row["predicted_position"],row["title"],artists,
-                row["release_year"],actual_pos,error,status,first_actual,
-                first_actual - first_forecast[json.dumps(key, ensure_ascii=False)] if first_actual else None,
-                actual.get(key, {}).get(first_actual) if first_actual is not None else None))
+            comparisons.append(ForecastComparison(
+                year, predicted_position, row["title"], artists, row["release_year"],
+                actual_pos, error, status, first_actual,
+                first_actual - first_forecast[key_text] if first_actual is not None else None,
+                actual.get(key, {}).get(first_actual) if first_actual is not None else None,
+                forecast_type,
+            ))
+
+        delayed_this_year = {
+            key for key, positions in actual.items()
+            if year in positions and key not in forecast_keys
+            and json.dumps(key, ensure_ascii=False) in first_forecast
+            and first_forecast[json.dumps(key, ensure_ascii=False)] < year
+            and min((actual_year for actual_year in positions
+                     if actual_year >= first_forecast[json.dumps(key, ensure_ascii=False)]), default=None) == year
+        }
         for key, pos in actual_this_year.items():
-            if key not in forecast_keys:
-                # Unexpected actual entrant; no predicted position exists.
-                title = next((r["title"] for r,k,_ in parsed_rows if k == key), "")
-                artists = next((a for r,k,a in parsed_rows if k == key), ())
+            if key not in forecast_keys and key not in delayed_this_year:
+                title = next((r["title"] for r,k,_,_ in parsed_rows if k == key), "")
+                artists = next((a for r,k,a,_ in parsed_rows if k == key), ())
                 if not title:
                     with get_connection(db_path) as connection:
                         song = connection.execute("""SELECT s.title,s.release_year,GROUP_CONCAT(a.artist_name,';') artists
@@ -241,26 +320,34 @@ def get_forecast_analysis(db_path: str | Path | None = None) -> tuple[list[Forec
                             LEFT JOIN song_artists sa USING(song_id) LEFT JOIN artists a USING(artist_id)
                             WHERE r.ranking_year=? AND re.position=? GROUP BY s.song_id""",(year,pos)).fetchone()
                     if song:
-                        title=song["title"]; artists=tuple((song["artists"] or "").split(";"))
-                unexpected.append(ForecastComparison(year,0,title,artists,key[1],pos,None,"UNEXPECTED",year,0))
-        count_actual = len(actual_this_year)
-        metrics.append(ForecastMetric(year,len(year_rows),count_actual,hits,len(year_rows)-hits,
-            count_actual-hits,hits/len(year_rows) if year_rows else 0,
-            hits/count_actual if count_actual else 0,mean(errors) if errors else None,
-            int(exact),int(within5),int(within10)))
-    comparisons.sort(key=lambda x:(x.forecast_year,x.predicted_position))
-    unexpected.sort(key=lambda x:(x.forecast_year,x.actual_position or 999))
+                        title = song["title"]
+                        artists = tuple((song["artists"] or "").split(";"))
+                unexpected.append(ForecastComparison(year, None, title, artists, key[1], pos, None,
+                    "UNEXPECTED", year, 0, pos, "NONE"))
+
+        actual_count = len(actual_this_year)
+        unexpected_count = sum(1 for key in actual_this_year if key not in forecast_keys and key not in delayed_this_year)
+        metrics.append(ForecastMetric(
+            year, len(main_rows), actual_count, main_hits, len(main_rows)-main_hits,
+            unexpected_count, main_hits/len(main_rows) if main_rows else 0,
+            main_hits/actual_count if actual_count else 0, mean(errors) if errors else None,
+            int(exact), int(within5), int(within10), len(mention_rows), mention_hits,
+            len(mention_rows)-mention_hits, mention_hits/len(mention_rows) if mention_rows else None,
+        ))
+
+    comparisons.sort(key=lambda x: (x.forecast_year, x.predicted_position if x.predicted_position is not None else 999))
+    unexpected.sort(key=lambda x: (x.forecast_year, x.actual_position or 999))
     return metrics, comparisons, unexpected
 
 
 def get_delayed_forecasts(db_path: str | Path | None = None) -> list[ForecastComparison]:
-    """Песни, впервые попавшие в рейтинг позже года первого прогноза."""
+    """Уникальные отложенные хиты из любого прогнозного списка, по первому прогнозу."""
     _, comparisons, _ = get_forecast_analysis(db_path)
     unique: dict[tuple, ForecastComparison] = {}
     for item in comparisons:
         if item.first_actual_year is not None and item.delay_years and item.delay_years > 0:
-            key = _identity(item.title,item.release_year,item.artists)
+            key = _identity(item.title, item.release_year, item.artists)
             current = unique.get(key)
             if current is None or item.forecast_year < current.forecast_year:
                 unique[key] = item
-    return sorted(unique.values(), key=lambda x:(x.delay_years or 0,x.title.casefold()))
+    return sorted(unique.values(), key=lambda x: (x.delay_years or 0, x.title.casefold()))

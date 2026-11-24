@@ -10,6 +10,8 @@ from src.database import get_connection
 from src.importer import import_excel
 from src.report import generate_excel_report
 from src.analytics import get_composition_statistics
+import web.api.data as web_data
+from unittest.mock import patch
 
 
 HEADERS = ["Исполнители", "Песня", "Язык", "Страна", "Год"]
@@ -58,6 +60,20 @@ class ExcelReportTests(unittest.TestCase):
                 table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()]
                 for table in tables
             }
+
+    def test_website_all_time_ranking_reuses_excel_song_statistics(self) -> None:
+        with patch.object(web_data, "DATABASE_PATH", self.db_path):
+            ranking = web_data.get_all_time_ranking()
+
+        shared_track = next(item for item in ranking if item["title"] == "Shared track")
+        # В двух годах песня получила 50 + 49 баллов. Два исполнителя
+        # не должны размножать строки и удваивать итог до 198.
+        self.assertEqual(shared_track["appearances"], 2)
+        self.assertEqual(shared_track["total_points"], 99)
+        self.assertEqual(shared_track["artists"], "Artist A; Artist B")
+        self.assertEqual(shared_track["countries"], ["Sweden", "USA"])
+        self.assertEqual(shared_track["languages"], ["English", "Russian"])
+        self.assertEqual(shared_track["last_year"], 2024)
 
     def test_report_has_four_sheets_and_expected_values(self) -> None:
         before = self._database_snapshot()

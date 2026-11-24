@@ -74,3 +74,22 @@ input { min-width: 210px; }
 .chart-wrap { position: relative; width: 100%; height: 260px; padding: 8px 4px 4px; }
 .chart-wrap-small { height: 220px; margin-top: 12px; }
 .toolbar select { min-width: 120px; }
+
+/* Compact layout and contained tables */
+.grid { align-items: start; }
+.grid > * { min-width: 0; align-self: start; }
+.panel { min-width: 0; }
+.table-scroll { max-height: 390px; overflow: auto; scrollbar-width: thin; scrollbar-color: #40536d #101a2b; }
+.table-scroll-static { max-height: none; overflow: visible; }
+.table-scroll .data-table thead th { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+.data-table { min-width: 100%; }
+.data-table th, .data-table td { white-space: nowrap; }
+.data-table td:nth-child(2), .data-table td:nth-child(3) { white-space: normal; }
+.ranking-toolbar { padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.ranking-toolbar select { min-width: 145px; }
+.ranking-toolbar input { flex: 1 1 220px; }
+.forecast-toolbar { margin: 2px 0 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+.chart-panel { min-height: 0; }
+@media (max-width: 1000px) { .ranking-toolbar select { flex: 1 1 150px; } }
+@media (max-width: 680px) { .table-scroll { max-height: 340px; } .table-scroll-static { max-height: none; overflow-x: auto; } .ranking-toolbar select, .ranking-toolbar input { width: 100%; flex: 1 1 100%; } }
+@media (min-width: 1001px) { #ranking-languages { grid-column: 1 / -1; } }

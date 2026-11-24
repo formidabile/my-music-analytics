@@ -94,14 +94,16 @@ CREATE TABLE IF NOT EXISTS forecast_years (
 CREATE TABLE IF NOT EXISTS forecast_entries (
     forecast_entry_id INTEGER PRIMARY KEY,
     forecast_year INTEGER NOT NULL,
-    predicted_position INTEGER NOT NULL CHECK (predicted_position > 0),
+    forecast_type TEXT NOT NULL DEFAULT 'MAIN' CHECK (forecast_type IN ('MAIN','MENTION')),
+    predicted_position INTEGER,
     title TEXT NOT NULL,
     release_year INTEGER NOT NULL CHECK (release_year BETWEEN 1900 AND 2100),
     artists_json TEXT NOT NULL,
     languages_json TEXT NOT NULL,
     countries_json TEXT NOT NULL,
     identity_key TEXT NOT NULL,
-    UNIQUE (forecast_year, predicted_position),
+    CHECK ((forecast_type='MAIN' AND predicted_position BETWEEN 1 AND 50)
+        OR (forecast_type='MENTION' AND predicted_position IS NULL)),
     UNIQUE (forecast_year, identity_key),
     FOREIGN KEY (forecast_year) REFERENCES forecast_years(forecast_year) ON DELETE CASCADE
 );

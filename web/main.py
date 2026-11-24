@@ -67,6 +67,14 @@ def years():
     return {"years": data.get_years()}
 
 
+@app.get("/api/rankings/all-time")
+def all_time_ranking():
+    entries = data.get_all_time_ranking()
+    if not entries:
+        raise HTTPException(status_code=404, detail="Данные рейтингов не найдены")
+    return {"year": "all-time", "entries": entries, "composition": data.get_all_time_ranking_composition()}
+
+
 @app.get("/api/rankings/{year}")
 def ranking(year: int):
     result = data.get_ranking(year)

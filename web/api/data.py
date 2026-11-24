@@ -100,7 +100,7 @@ def get_ranking(year: int) -> list[dict[str, Any]]:
     with get_connection() as connection:
         rows = connection.execute(
             """SELECT re.position, s.song_id, s.title, s.release_year,
-                      GROUP_CONCAT(a.artist_name, '; ') AS artists,
+                      GROUP_CONCAT(DISTINCT a.artist_name) AS artists,
                       r.top_size - re.position + 1 AS points
                FROM ranking_entries re
                JOIN rankings r USING (ranking_id)
@@ -112,8 +112,131 @@ def get_ranking(year: int) -> list[dict[str, Any]]:
                ORDER BY re.position""",
             (year,),
         ).fetchall()
-    return [dict(row) for row in rows]
+        song_ids = [int(row["song_id"]) for row in rows]
+        countries: dict[int, list[str]] = {song_id: [] for song_id in song_ids}
+        languages: dict[int, list[str]] = {song_id: [] for song_id in song_ids}
+        if song_ids:
+            placeholders = ",".join("?" for _ in song_ids)
+            for row in connection.execute(
+                f"""SELECT sc.song_id, c.country_name AS value
+                    FROM song_countries sc JOIN countries c USING (country_id)
+                    WHERE sc.song_id IN ({placeholders}) ORDER BY c.country_name""",
+                song_ids,
+            ):
+                countries[int(row["song_id"])].append(str(row["value"]))
+            for row in connection.execute(
+                f"""SELECT sl.song_id, l.language_name AS value
+                    FROM song_languages sl JOIN languages l USING (language_id)
+                    WHERE sl.song_id IN ({placeholders}) ORDER BY l.language_name""",
+                song_ids,
+            ):
+                languages[int(row["song_id"])].append(str(row["value"]))
+    result = []
+    for row in rows:
+        item = dict(row)
+        song_id = int(item["song_id"])
+        item["countries"] = countries[song_id]
+        item["languages"] = languages[song_id]
+        result.append(item)
+    return result
 
+
+
+def get_all_time_ranking() -> list[dict[str, Any]]:
+    """Возвращает общий рейтинг, используя ту же аналитику песен, что и Excel-отчёт."""
+    if not _database_exists():
+        return []
+
+    # Важно не пересчитывать баллы SQL-запросом с JOIN song_artists:
+    # у дуэтов такой JOIN размножал строки и удваивал сумму баллов.
+    # get_song_statistics — единый источник расчёта для сайта и Excel-отчёта.
+    songs = get_song_statistics(DATABASE_PATH)
+
+    countries: dict[int, list[str]] = {}
+    languages: dict[int, list[str]] = {}
+    with get_connection(DATABASE_PATH) as connection:
+        for row in connection.execute(
+            """SELECT sc.song_id, c.country_name AS value
+               FROM song_countries sc JOIN countries c USING (country_id)
+               ORDER BY c.country_name"""
+        ):
+            countries.setdefault(int(row["song_id"]), []).append(str(row["value"]))
+        for row in connection.execute(
+            """SELECT sl.song_id, l.language_name AS value
+               FROM song_languages sl JOIN languages l USING (language_id)
+               ORDER BY l.language_name"""
+        ):
+            languages.setdefault(int(row["song_id"]), []).append(str(row["value"]))
+
+    result = []
+    for position, song in enumerate(songs, 1):
+        present_years = [year for year, song_position in song.positions_by_year.items()
+                         if song_position is not None]
+        result.append({
+            "position": position,
+            "song_id": song.song_id,
+            "title": song.title,
+            "release_year": song.release_year,
+            "artists": "; ".join(song.artists),
+            "appearances": song.appearances,
+            "total_points": song.total_points,
+            "average_position": song.average_position,
+            "best_position": song.best_position,
+            "last_year": max(present_years) if present_years else None,
+            "countries": countries.get(song.song_id, []),
+            "languages": languages.get(song.song_id, []),
+        })
+    return result
+
+
+def get_all_time_ranking_composition() -> dict[str, Any]:
+    """Состав уникальных песен за всю историю; возраст считается на последний год рейтинга."""
+    if not _database_exists():
+        return {"entries_count": 0, "age": [], "countries": [], "languages": []}
+    years = get_years()
+    reference_year = max(years, default=0)
+    with get_connection(DATABASE_PATH) as connection:
+        entries = connection.execute(
+            """SELECT DISTINCT s.song_id, s.release_year
+               FROM ranking_entries re JOIN songs s USING (song_id)"""
+        ).fetchall()
+        country_rows = connection.execute(
+            """SELECT DISTINCT sc.song_id, c.country_name AS category
+               FROM ranking_entries re JOIN song_countries sc USING (song_id)
+               JOIN countries c USING (country_id)"""
+        ).fetchall()
+        language_rows = connection.execute(
+            """SELECT DISTINCT sl.song_id, l.language_name AS category
+               FROM ranking_entries re JOIN song_languages sl USING (song_id)
+               JOIN languages l USING (language_id)"""
+        ).fetchall()
+    total = len(entries)
+    labels = ["Актуальные хиты", "Устоявшиеся хиты", "Старые хиты", "Легендарные хиты", "Классика", "Не указано"]
+    counts = {label: 0 for label in labels}
+    for entry in entries:
+        release_year = entry["release_year"]
+        age = reference_year - int(release_year) if release_year is not None else None
+        if age is None or age < 0: category = "Не указано"
+        elif age <= 3: category = "Актуальные хиты"
+        elif age <= 10: category = "Устоявшиеся хиты"
+        elif age <= 20: category = "Старые хиты"
+        elif age <= 30: category = "Легендарные хиты"
+        else: category = "Классика"
+        counts[category] += 1
+
+    def stats(rows):
+        members: dict[str, set[int]] = {}
+        for row in rows:
+            members.setdefault(str(row["category"]), set()).add(int(row["song_id"]))
+        assigned = set().union(*members.values()) if members else set()
+        missing = {int(row["song_id"]) for row in entries} - assigned
+        if missing: members["Не указано"] = missing
+        return [{"category": key, "songs_count": len(ids), "share": len(ids) / total if total else 0.0}
+                for key, ids in sorted(members.items(), key=lambda item: (-len(item[1]), item[0].casefold()))]
+    return {"entries_count": total, "reference_year": reference_year,
+            "age": [{"category": key, "songs_count": value, "share": value / total if total else 0.0}
+                    for key, value in counts.items() if value],
+            "countries": stats(country_rows), "languages": stats(language_rows)}
 
 def get_ranking_composition(year: int) -> dict[str, Any]:
     """Возвращает возрастной, страновой и языковой состав одного рейтинга."""
@@ -315,4 +438,5 @@ def get_forecasts_payload() -> dict[str, Any]:
         "comparisons": [_dict(item) for item in comparisons],
         "unexpected": [_dict(item) for item in unexpected],
         "delayed": [_dict(item) for item in delayed],
+        "mentions": [_dict(item) for item in comparisons if item.forecast_type == "MENTION"],
     }

@@ -54,7 +54,8 @@ def _write_sheet(workbook: Workbook, title: str, headers: Sequence[str], rows: S
 
 def _comparison_row(item: ForecastComparison) -> tuple[object, ...]:
     return (
-        item.forecast_year, item.predicted_position, item.title, _artists(item.artists),
+        item.forecast_year, "Достойные упоминания" if item.forecast_type == "MENTION" else "Основной Top-50",
+        item.predicted_position, item.title, _artists(item.artists),
         item.release_year, item.actual_position, item.position_error,
         abs(item.position_error) if item.position_error is not None else None,
         item.status, item.first_actual_year, item.first_actual_position, item.delay_years,
@@ -88,7 +89,8 @@ def generate_forecast_report(
         for m in metrics:
             positions = unexpected_by_year[m.year]
             metric_rows.append((
-                m.year, m.predicted_count, m.actual_count, m.hits, m.misses, m.unexpected,
+                m.year, m.predicted_count, m.hits, m.misses, m.mentions_count, m.mentions_hits,
+                m.mentions_misses, m.mentions_rate, m.actual_count, m.unexpected,
                 m.precision, m.recall, m.mae, m.exact_matches, m.within_5, m.within_10,
                 mean(positions) if positions else None,
                 median(positions) if positions else None,
@@ -99,20 +101,22 @@ def generate_forecast_report(
                 len(positions) / m.actual_count if m.actual_count else 0.0,
             ))
         _write_sheet(wb, "Сводка прогнозов", [
-            "Год прогноза", "Песен в прогнозе", "Песен в фактическом Top-50", "Попаданий",
-            "Не попали", "Неожиданных песен", "Precision", "Recall", "MAE",
+            "Год прогноза", "Основных прогнозов", "Попаданий из основного списка",
+            "Не попали из основного списка", "Достойных упоминания", "Попаданий из дополнительных",
+            "Не попали из дополнительных", "Результативность дополнительных", "Песен в фактическом Top-50",
+            "Неожиданных песен", "Precision", "Recall", "MAE",
             "Точная позиция", "Ошибка ≤ 5", "Ошибка ≤ 10",
             "Средняя позиция неожиданных", "Медианная позиция неожиданных",
             "Лучшая позиция неожиданной", "Худшая позиция неожиданной",
             "Неожиданных в Top-10", "Неожиданных в Top-20", "Доля неожиданных от Top-50",
         ], metric_rows)
-        for col in (7, 8, 19):
+        for col in (8, 11, 12, 23):
             for cell in wb["Сводка прогнозов"][get_column_letter(col)][1:]:
                 cell.number_format = "0.0%"
 
         comparison_rows = [_comparison_row(x) for x in comparisons]
         _write_sheet(wb, "Сопоставление прогнозов", [
-            "Год прогноза", "Прогнозная позиция", "Песня", "Исполнители", "Год выпуска",
+            "Год прогноза", "Тип списка", "Прогнозная позиция", "Песня", "Исполнители", "Год выпуска",
             "Фактическая позиция в этом году", "Ошибка позиции*", "Абсолютная ошибка",
             "Статус", "Первый год в Top-50", "Позиция первого попадания", "Задержка, лет",
         ], comparison_rows)
@@ -122,12 +126,23 @@ def generate_forecast_report(
             x.forecast_year, x.actual_position, x.title, _artists(x.artists), x.release_year,
         ) for x in unexpected])
         _write_sheet(wb, "Отложенные попадания", [
-            "Первый год прогноза", "Первая прогнозная позиция", "Песня", "Исполнители",
+            "Первый год прогноза", "Тип первого списка", "Первая прогнозная позиция", "Песня", "Исполнители",
             "Год выпуска", "Первый год в Top-50", "Позиция первого попадания", "Задержка, лет",
         ], [(
-            x.forecast_year, x.predicted_position, x.title, _artists(x.artists), x.release_year,
+            x.forecast_year, "Достойные упоминания" if x.forecast_type == "MENTION" else "Основной Top-50",
+            x.predicted_position, x.title, _artists(x.artists), x.release_year,
             x.first_actual_year, x.first_actual_position, x.delay_years,
         ) for x in delayed])
+        mention_rows = [(
+            x.forecast_year, x.title, _artists(x.artists), x.release_year,
+            x.actual_position, x.first_actual_year,
+            "Попала в год прогноза" if x.status == "MENTION_HIT" else
+            "Отложенный хит" if x.status == "DELAYED" else "Пока не реализовалась",
+        ) for x in comparisons if x.forecast_type == "MENTION"]
+        _write_sheet(wb, "Достойные упоминания", [
+            "Год прогноза", "Песня", "Исполнители", "Год выпуска", "Фактическая позиция",
+            "Первый год в Top-50", "Результат",
+        ], mention_rows)
 
         by_song: dict[tuple, list[ForecastComparison]] = defaultdict(list)
         for item in comparisons:
@@ -152,21 +167,23 @@ def generate_forecast_report(
         ], repeated_rows)
 
         pending_rows = [(
-            x.forecast_year, x.predicted_position, x.title, _artists(x.artists), x.release_year,
-        ) for x in comparisons if x.status == "PENDING"]
+            x.forecast_year, "Основной Top-50", x.predicted_position, x.title, _artists(x.artists), x.release_year,
+        ) for x in comparisons if x.status == "PENDING" and x.forecast_type == "MAIN"]
         _write_sheet(wb, "Нереализованные прогнозы", [
-            "Год прогноза", "Прогнозная позиция", "Песня", "Исполнители", "Год выпуска",
+            "Год прогноза", "Тип списка", "Прогнозная позиция", "Песня", "Исполнители", "Год выпуска",
         ], pending_rows)
 
         notes = [
-            ("Precision", "Попадания / число песен в прогнозе. Непредсказанные позиции неполного прогноза не считаются ошибками."),
-            ("Recall", "Попадания / число песен фактического Top-50."),
-            ("Статистика неожиданных попаданий", "Рассчитывается по песням фактического Top-50, отсутствовавшим в прогнозе этого же года. Средняя и медианная позиции — по фактическим местам; лучшая — минимальный номер позиции, худшая — максимальный. Доля — число неожиданных песен / размер фактического Top-50."),
+            ("Precision", "Попадания из основного Top-50 / число основных прогнозов. Дополнительные рекомендации в расчёт не входят."),
+            ("Recall", "Попадания из основного Top-50 / число песен фактического Top-50. Дополнительные рекомендации в числитель не входят."),
+            ("Достойные упоминания", "Дополнительные кандидаты после первых 50 строк. Их результативность рассчитывается отдельно; они не увеличивают Precision и Recall основного прогноза."),
+            ("Неожиданные попадания", "Песни фактического Top-50, отсутствовавшие и в основном прогнозе, и среди достойных упоминания в том же году."),
+            ("Статистика неожиданных попаданий", "Рассчитывается по песням фактического Top-50, отсутствовавшим в обоих прогнозных списках этого же года."),
             ("MAE", "Среднее абсолютное отклонение позиций только для песен, попавших в Top-50 в год прогноза."),
             ("Ошибка позиции", "Фактическая позиция минус прогнозная. Положительное значение означает, что песня оказалась ниже прогноза."),
-            ("Отложенное попадание", "Песня не попала в Top-50 в год прогноза, но впервые появилась в одном из последующих фактических рейтингов. Задержка считается от первого года прогноза."),
+            ("Отложенное попадание", "Песня из основного прогноза или достойных упоминания не попала в Top-50 в год первого прогноза, но впервые появилась в одном из последующих фактических рейтингов. Учитывается один раз по самому раннему прогнозу."),
             ("Повторные прогнозы", "Каждый прогноз одной песни в отдельном году оценивается самостоятельно; в листе показана история таких прогнозов."),
-            ("Нереализованный прогноз", "На момент формирования отчёта песня не появилась ни в одном фактическом рейтинге начиная с года первого прогноза."),
+            ("Нереализованный прогноз", "В этот список входят только песни основного Top-50, которые пока не появились в фактических рейтингах. Дополнительные рекомендации показываются отдельно."),
         ]
         _write_sheet(wb, "Методика", ["Показатель", "Правило расчёта"], notes)
 
