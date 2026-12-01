@@ -1,0 +1,18 @@
+services:
+  music-statistics:
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    container_name: music-statistics-dashboard
+    ports:
+      - "${MUSIC_STATS_PORT:-8000}:8000"
+    volumes:
+      - ./database:/app/database
+      - ./data:/app/data:ro
+      - ./reports:/app/reports
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+    restart: unless-stopped
